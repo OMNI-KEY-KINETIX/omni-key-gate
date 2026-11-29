@@ -171,7 +171,15 @@ function score(it, now) {
   s += Math.max(0, 6 - (now - it.ts) / 3600 / 6);
   return s;
 }
+const STOP = new Set(["that","this","with","from","into","over","after","amid","than","will","says","could","would","about","their","report","reports"]);
+const words = (t) => new Set(t.toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter((w) => w.length > 3 && !STOP.has(w)).map((w) => w.replace(/(ing|es|s)$/, "")));
+function similar(a, b) {
+  const A = words(a), B = words(b); if (A.size < 3 || B.size < 3) return false;
+  let c = 0; for (const w of A) if (B.has(w)) c++;
+  return c / Math.min(A.size, B.size) >= 0.5;   // та же история от другого издания
+}
 async function newsPost(env, now) {
+  let recent = []; try { recent = JSON.parse((await env.GATE_KV.get("ap:titles")) || "[]"); } catch {}
   const all = [];
   await Promise.all(FEEDS.map(async ([name, url]) => {
     try {
@@ -185,8 +193,9 @@ async function newsPost(env, now) {
   for (const { it } of ranked.slice(0, 15)) {
     const key = "n:" + it.link.slice(0, 200);
     if (await env.GATE_KV.get(key)) continue;
+    if (recent.some((t) => similar(t, it.title))) continue;
     const text = "📰 Crypto news\n\n" + it.title + "\n" + it.link + "\n\nvia " + it.source + ". Automated digest, not our opinion. " + TAIL;
-    return { text, commit: () => env.GATE_KV.put(key, "1", { expirationTtl: 14 * 86400 }) };
+    return { text, commit: async () => { await env.GATE_KV.put(key, "1", { expirationTtl: 14 * 86400 }); await env.GATE_KV.put("ap:titles", JSON.stringify([it.title, ...recent].slice(0, 40)), { expirationTtl: 14 * 86400 }); } };
   }
   return null;
 }
@@ -221,4 +230,4 @@ export async function runScheduled(env, tg, nowMs = Date.now()) {
   if (log.length) await env.GATE_KV.put("ap:last", JSON.stringify({ t: now, log }), { expirationTtl: 7 * 86400 });
   return log;
 }
-export const _test = { LEARN, SECURITY, LORE, VERIFY, parseItems, score, countdownPost, pulsePost, projectPost, newsPost };
+export const _test = { similar, LEARN, SECURITY, LORE, VERIFY, parseItems, score, countdownPost, pulsePost, projectPost, newsPost };
