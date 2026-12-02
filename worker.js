@@ -1,4 +1,5 @@
 import { runScheduled } from "./autopost.js";
+import { runDozor } from "./dozor.js";
 // OMNI-KEY Gate — выдаёт ОДНОРАЗОВУЮ ссылку в закрытый канал Alpha владельцу пасса GatePass.
 // Как проверяется: 1) кошелёк подписывает сообщение (бесплатно, это НЕ транзакция),
 // 2) Worker восстанавливает адрес из подписи, 3) читает GatePass.accessLevel(адрес) из блокчейна,
@@ -129,7 +130,10 @@ export default {
     return J(req, 404, { error: "not_found" });
   },
   // Автопилот публичного канала (Cron раз в час). Любая ошибка здесь не влияет на выдачу ссылок.
+  // Cron каждые 10 минут: автопилот работает как раньше (раз в час, в первые 10 минут часа), Дозор: каждый запуск.
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runScheduled(env, tg).catch(() => {}));
+    const t = (event && event.scheduledTime) || Date.now();
+    if (new Date(t).getUTCMinutes() < 10) ctx.waitUntil(runScheduled(env, tg).catch(() => {}));
+    ctx.waitUntil(runDozor(env, tg).catch(() => {}));
   },
 };
