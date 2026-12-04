@@ -125,7 +125,10 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(req) });
-    if (url.pathname === "/health") return J(req, 200, { ok: true, configured: !!(env.BOT_TOKEN && env.CHAT_ID && env.GATE_KV) });
+    if (url.pathname === "/health") {
+      let dozor; try { const s = env.GATE_KV ? JSON.parse((await env.GATE_KV.get("dz:status")) || "null") : null; dozor = s ? { code: s.code, owner: s.owner, tg: s.tg, chain: s.chain || "ok", updates: s.upd || 0, paired: !!s.paired, badcode: s.badcode || 0, lastRun: s.t ? new Date(s.t * 1000).toISOString() : null } : "no_run_yet"; } catch { dozor = "error"; }
+      return J(req, 200, { ok: true, configured: !!(env.BOT_TOKEN && env.CHAT_ID && env.GATE_KV), dozor });
+    }
     if (url.pathname === "/claim" && req.method === "POST") return handleClaim(req, env);
     return J(req, 404, { error: "not_found" });
   },

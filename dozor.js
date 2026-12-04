@@ -143,26 +143,42 @@ function weeklyText(cur, nowMs, env, lastPost) {
 // ---------- владелец: привязка и команды ----------
 function same(a, b) { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; }
 
-async function pollOwner(env, tg, cur, nowMs, owner) {
+async function pollOwner(env, tg, cur, nowMs, owner, st) {
   const codeOk = !!env.DOZOR_CODE && String(env.DOZOR_CODE).length >= 12;
+  st.code = codeOk ? "ok" : (env.DOZOR_CODE ? "short" : "none");
   if (!codeOk && !owner) return owner;
   const off = parseInt((await env.GATE_KV.get("dz:off")) || "0", 10) || 0;
-  let r; try { r = await tg(env, "getUpdates", { offset: off, timeout: 0, limit: 20, allowed_updates: ["message"] }); } catch { return owner; }
-  if (!r || !r.ok || !Array.isArray(r.result) || !r.result.length) return owner;
+  let r;
+  try { r = await tg(env, "getUpdates", { offset: off, timeout: 0, limit: 20, allowed_updates: ["message"] }); } catch { st.tg = "net_error"; return owner; }
+  if (r && !r.ok) {
+    st.tg = String(r.description || "error").slice(0, 80);
+    // на боте мог остаться старый webhook: Worker его не использует, поэтому снимаем, иначе getUpdates не работает
+    if (/webhook/i.test(st.tg)) { try { const d = await tg(env, "deleteWebhook", { drop_pending_updates: false }); st.tg += d && d.ok ? " | webhook_deleted" : " | webhook_delete_failed"; } catch {} }
+    return owner;
+  }
+  st.tg = "ok";
+  if (!r || !Array.isArray(r.result)) return owner;
+  st.upd = r.result.length;
+  if (!r.result.length) return owner;
   let next = off;
   for (const u of r.result) {
     next = Math.max(next, u.update_id + 1);
     const m = u.message; if (!m || !m.chat || m.chat.type !== "private" || typeof m.text !== "string") continue;
     const text = m.text.trim(), cid = String(m.chat.id);
-    const mm = /^\/(start|pair)\s+(\S+)$/.exec(text);
-    if (mm && codeOk && same(mm[2], String(env.DOZOR_CODE))) {
-      owner = cid; await env.GATE_KV.put("dz:owner", cid);
+    const mm = /^\/(start|pair)(?:@\w+)?\s+(\S+)$/.exec(text);
+    if (mm && codeOk && same(mm[2], String(env.DOZOR_CODE).trim())) {
+      owner = cid; await env.GATE_KV.put("dz:owner", cid); st.paired = 1;
       try { await tg(env, "deleteMessage", { chat_id: cid, message_id: m.message_id }); } catch {}
-      await tg(env, "sendMessage", { chat_id: cid, text: "✅ Дозор подключён. Я буду писать сюда о платежах, продажах пропусков, движениях в пуле и угрозах безопасности.\nКоманды: /status, /help\n\n" + statusText(cur, nowMs) });
+      await tg(env, "sendMessage", { chat_id: cid, text: "✅ Дозор подключён. Я буду писать сюда о платежах, продажах пропусков, движениях в пуле и угрозах безопасности.\nКоманды: /status, /help\n\n" + (cur ? statusText(cur, nowMs) : "") });
+      continue;
+    }
+    if (mm && !owner) {
+      st.badcode = (st.badcode || 0) + 1;
+      await tg(env, "sendMessage", { chat_id: cid, text: codeOk ? "Код не подошёл. Проверьте раскладку (латиница), заглавные буквы и отсутствие пробелов внутри кода." : "Дозор пока не настроен: в Cloudflare нет подходящего секрета DOZOR_CODE (нужно минимум 12 символов)." }).catch(() => {});
       continue;
     }
     if (owner && cid === owner) {
-      if (text === "/status") await tg(env, "sendMessage", { chat_id: cid, text: statusText(cur, nowMs) });
+      if (text === "/status") await tg(env, "sendMessage", { chat_id: cid, text: cur ? statusText(cur, nowMs) : "Данные блокчейна сейчас недоступны, повторите через несколько минут." });
       else if (text === "/help" || text === "/start") await tg(env, "sendMessage", { chat_id: cid, text: "Дозор OMNI-KEY. Команды: /status (состояние сейчас), /help. Остальное приходит само." });
     }
   }
@@ -173,12 +189,21 @@ async function pollOwner(env, tg, cur, nowMs, owner) {
 // ---------- главный запуск ----------
 export async function runDozor(env, tg, nowMs = Date.now(), deps = {}) {
   if (env.DOZOR === "off" || !env.BOT_TOKEN || !env.GATE_KV) return [];
-  const nowS = Math.floor(nowMs / 1000), log = [];
-  let cur;
-  try { cur = await (deps.read || readChain)(); } catch (e) { return ["chain_error:" + String(e && e.message).slice(0, 60)]; }
-  const siteOk = await (deps.site || checkSite)();
+  const nowS = Math.floor(nowMs / 1000), log = [], st = { t: nowS };
+  let cur = null, chainErr = null;
+  try { cur = await (deps.read || readChain)(); } catch (e) { chainErr = "chain_error:" + String(e && e.message).slice(0, 60); st.chain = chainErr; }
   let owner = await env.GATE_KV.get("dz:owner");
-  owner = await pollOwner(env, tg, cur, nowMs, owner);
+  try { owner = await pollOwner(env, tg, cur, nowMs, owner, st); } catch (e) { st.poll = String(e && e.message).slice(0, 60); }
+  st.owner = !!owner;
+  const saveStatus = async () => {
+    try {
+      const prevSt = JSON.parse((await env.GATE_KV.get("dz:status")) || "null") || {};
+      const key = (x) => JSON.stringify({ ...x, t: 0, last: 0 });
+      if (key(prevSt) !== key(st) || nowS - (prevSt.t || 0) > 3600) await env.GATE_KV.put("dz:status", JSON.stringify(st));
+    } catch {}
+  };
+  if (!cur) { await saveStatus(); return [chainErr]; }
+  const siteOk = await (deps.site || checkSite)();
   const sendPriv = async (text) => { if (!owner) { log.push("priv:no_owner"); return; } try { const r = await tg(env, "sendMessage", { chat_id: owner, text }); log.push(r && r.ok ? "priv:sent" : "priv:fail"); } catch { log.push("priv:error"); } };
   const sendPub = async (text) => { try { const r = await tg(env, "sendMessage", { chat_id: CHANNEL, text, link_preview_options: { is_disabled: true } }); log.push(r && r.ok ? "pub:sent" : "pub:fail"); } catch { log.push("pub:error"); } };
 
@@ -221,6 +246,7 @@ export async function runDozor(env, tg, nowMs = Date.now(), deps = {}) {
     }
   }
   if (dirty) await env.GATE_KV.put("dz:snap", JSON.stringify(snap));
+  await saveStatus();
   return log;
 }
 
